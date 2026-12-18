@@ -1,189 +1,72 @@
-var express = require("express");
-var mongojs = require("mongojs");
-var bodyParser = require('body-parser');
-var request = require('request');
-var PORT = process.env.PORT || 3001;
-var app = express();
+const express = require('express');
+const { MongoClient, ObjectId } = require('mongodb');
+const app = express();
+const client = new MongoClient(process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/books_db');
+const db = client.db();
+const jokes = db.collection('jokes');
 
+app.use(express.json({ limit: '32kb' }));
+app.use(express.urlencoded({ extended: false, limit: '32kb' }));
 
-// set the app up with bodyparser
-app.use(bodyParser());
+async function findBooks(query) {
+    const url = new URL('https://www.googleapis.com/books/v1/volumes');
+    url.searchParams.set('q', query);
+    const result = await fetch(url, { signal: AbortSignal.timeout(10000), redirect: 'error' });
+    if (!result.ok) throw new Error('Lookup failed');
+    return result.json();
+}
 
-// Database configuration
-var databaseUrl = process.env.MONGODB_URI || "books_db";
-var collections = ["books"];
-
-// Hook mongojs config to db variable
-var db = mongojs(databaseUrl, collections);
-
-// Log any mongojs errors to console
-db.on("error", function (error) {
-    console.log("Database Error:", error);
+app.get('/', async (req, res) => {
+    res.json(JSON.stringify(await findBooks('1984')));
 });
 
-//allow the api to be accessed by other apps
-app.use(function (req, res, next) {
-    res.header("Access-Control-Allow-Origin", "*");
-    res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
-    res.header("Access-Control-Allow-Methods", "POST, GET, OPTIONS, PUT, DELETE");
+app.post(['/getBookInfo', '/books'], async (req, res) => {
+    const book = req.body?.book;
+    if (typeof book !== 'string' || !book.trim() || book.length > 512) return res.sendStatus(400);
+    const result = await findBooks(book);
+    if (req.path === '/getBookInfo') return res.json(result);
+    const items = result.items || [];
+    const records = items.map(item => ({
+        description: item.searchInfo?.textSnippet,
+        title: item.volumeInfo?.title,
+        authors: item.volumeInfo?.authors,
+        image: item.volumeInfo?.imageLinks?.thumbnail,
+        link: item.saleInfo?.buyLink
+    }));
+    if (records.length) await db.collection('books').insertMany(records);
+    res.json({ succes: true, success: true, data: items });
+});
+
+app.param('id', (req, res, next, id) => {
+    if (!ObjectId.isValid(id)) return res.sendStatus(400);
+    req.filter = { _id: new ObjectId(id) };
     next();
 });
 
-app.get("/", (req, res) => {
-    request('https://www.googleapis.com/books/v1/volumes?q=1984', function (error, response, body) {
-        if (error) {
-            console.log(error)
-        } else {
-            res.json(body)
-        }
-    });
-})
-
-
-
-app.post("/getBookInfo", (req, res) => {
-    let book = req.body.book
-    console.log(book)
-    request('https://www.googleapis.com/books/v1/volumes?q=' + book, function (error, response, body) {
-        if (error) {
-            console.log(error)
-            res.json({ error: true })
-        } else {
-            res.json(JSON.parse(body))
-        }
-    });
-})
-
-app.post('/books', function (req, res) {
-    let book = req.body.book
-    console.log(book)
-    request('https://www.googleapis.com/books/v1/volumes?q=' + book, function (error, response, body) {
-        if (error) {
-            console.log(error)
-            res.json({ success: false })
-            return
-        }
-        const items = JSON.parse(body).items
-        for (let i = 0; i < items.length; i++) {
-
-            const book = {
-                description: items[i].searchInfo.textSnippet,
-                title: items[i].volumeInfo.title,
-                authors: items[i].volumeInfo.authors,
-                image: items[i].volumeInfo.imageLinks.thumbnail,
-                link: items[i].saleInfo.buyLink
-            }
-            db.books.insert(book, function (error, savedBooks) {
-                // handle error
-                if (i === items.length - 1) {
-                    res.json({
-                        succes: true,
-                        data: items
-                    })
-                }
-            });
-        }
-        // res.json(JSON.parse(body))
-    });
-    // var valid = true;
-    //validation first
-    // var valid = false;
-
-    // var isOnlyOneKey = Object.keys(req.body).length == 1;
-    // var onlyNameKey = Object.keys(req.body)[0] == 'name';
-    // var isLessThan1000Chars = Object.values(req.body)[0].length <= 1000;
-
-    // valid = isOnlyOneKey && onlyNameKey && isLessThan1000Chars;
-
-    // if (valid) {
-    //     db.books.insert(req.body, function (error, savedJoke) {
-    //         // Log any errors
-    //         if (error) {
-    //             res.send(error);
-    //         } else {
-    //             res.json(savedJoke);
-    //         }
-    //     });
-    // } else {
-    //     res.json({
-    //         error: 'data was not valid'
-    //     })
-    // }
+app.get('/jokes/:id', async (req, res) => {
+    res.json(await jokes.find(req.filter).toArray());
 });
 
-app.get('/jokes/:id', function (req, res) {
-    var joke_id = req.params.id;
-
-    db.jokes.find({
-        "_id": mongojs.ObjectID(joke_id)
-    }, function (error, joke) {
-        if (error) {
-            res.send(error);
-        } else {
-            res.json(joke);
-        }
-    });
-
+app.delete('/jokes/:id', async (req, res) => {
+    await jokes.deleteOne(req.filter);
+    res.json(req.params.id);
 });
 
-// localhost:3001/jokes/f2348hf23hfhhf
-app.delete('/jokes/:id', function (req, res) {
-    var joke_id = req.params.id;
-
-    db.jokes.remove({
-        "_id": mongojs.ObjectID(joke_id)
-    }, function (error, removed) {
-        if (error) {
-            res.send(error);
-        } else {
-            res.json(joke_id);
-        }
-    });
-
+app.put('/jokes/:id', async (req, res) => {
+    const name = req.body?.name;
+    if (typeof name !== 'string' || name.length > 1000) return res.sendStatus(400);
+    res.json(await jokes.findOneAndUpdate(req.filter, { $set: { name } }, { returnDocument: 'after' }));
 });
 
-app.put('/jokes/:id', function (req, res) {
-    var joke_id = req.params.id; //what package allows us to do this? by default from express - this allows us to access hard coded parts of the url
-    var joke = req.body; //what package allows us to do this? body parser
-
-    db.jokes.findAndModify({
-        query: {
-            "_id": mongojs.ObjectId(joke_id)
-        },
-        update: {
-            $set: {
-                "name": req.body.name
-            }
-        },
-        new: true
-    }, function (err, updatedJoke) {
-        res.json(updatedJoke);
-    });
-
+app.put('/jokes/votes/:id/:direction', async (req, res) => {
+    if (!['up', 'down'].includes(req.params.direction)) return res.sendStatus(400);
+    const votes = req.params.direction === 'up' ? 1 : -1;
+    res.json(await jokes.findOneAndUpdate(req.filter, { $inc: { votes } }, { returnDocument: 'after' }));
 });
 
-app.put("/jokes/votes/:id/:direction", function (req, res) {
-
-    var voteChange = 0;
-
-    if (req.params.direction == 'up') voteChange = 1;
-    else voteChange = -1;
-
-    //this is wrong I want to grab the current votes and increment by 1
-    db.jokes.findAndModify({
-        query: {
-            "_id": mongojs.ObjectId(req.params.id)
-        },
-        update: { $inc: { votes: voteChange } },
-        new: true
-    }, function (err, editedJoke) {
-        res.json(editedJoke);
-    });
+app.use((err, req, res, next) => {
+    res.sendStatus(err.status === 400 ? 400 : 502);
 });
 
-
-
-// Listen on port 3001
-app.listen(PORT, function () {
-    console.log('🌎 ==> Now listening on PORT %s! Visit http://localhost:%s in your browser!', PORT, PORT);
-});
+if (require.main === module) app.listen(process.env.PORT || 3001);
+module.exports = app;
